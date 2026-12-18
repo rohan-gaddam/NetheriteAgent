@@ -158,41 +158,84 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Plant a unique marker in the git-ignored secrets dir, then copy the
-      # ENTIRE repository into a throwaway alpine image using the same root
-      # context + .dockerignore the frontend build uses. If the marker is found
-      # anywhere in /ctx, the context leaked secret material and the build fails.
-      # This proves .dockerignore is a tested invariant, not a hope.
-      - name: Build app + frontend images and assert context hygiene
+      # Keep the leak probe uncached and independent of the image builds.
+      - name: Verify build-context secret exclusion
         run: |
           set -euo pipefail
-          probe="ws7-ctx-probe-$$-$(date +%s)"
-          mkdir -p infrastructure/docker/secrets
+          logs="$RUNNER_TEMP/netherite-docker-logs"
+          mkdir -p "$logs" infrastructure/docker/secrets
+          probe="ctx-probe-$$-$(date +%s)"
           printf '%s' "$probe" > infrastructure/docker/secrets/probe.txt
+          trap 'rm -f infrastructure/docker/secrets/probe.txt' EXIT
 
-          cat > /tmp/ctxleak.Dockerfile <<'EOF'
+          cat > "$RUNNER_TEMP/ctxleak.Dockerfile" <<'EOF'
           FROM alpine:3.20
           COPY . /ctx
           RUN if grep -rqF 'PROBE_TOKEN' /ctx; then echo '::error::build context leaked infrastructure/docker/secrets/probe.txt'; exit 1; else echo 'PASS: secrets dir excluded from root build context'; fi
           EOF
-          sed -i "s#PROBE_TOKEN#$probe#g" /tmp/ctxleak.Dockerfile
-          docker build -f /tmp/ctxleak.Dockerfile -t netherite-ctx:probe .
+          sed -i "s#PROBE_TOKEN#$probe#g" "$RUNNER_TEMP/ctxleak.Dockerfile"
+          docker build --no-cache --progress=plain -f "$RUNNER_TEMP/ctxleak.Dockerfile" -t netherite-ctx:probe . 2>&1 | tee "$logs/context.log"
 
-          cd frontend
-          docker build -t netherite-frontend:ci -f Dockerfile ..
-          cd ..
-          cd backend
-          docker build -t netherite-agent-app:ci -f netherite-app/Dockerfile .
-          cd ..
+      - name: Build frontend image
+        run: |
+          set -euo pipefail
+          docker build --progress=plain -t netherite-frontend:ci -f frontend/Dockerfile . 2>&1 | tee "$RUNNER_TEMP/netherite-docker-logs/frontend.log"
 
-          echo "PASS: app + frontend production images build with pinned base images"
+      # Cache only backend image layers. Runtime secrets remain excluded from the
+      # build context and the independently executed leak probe is never cached.
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Cache backend build layers
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/netherite-backend-buildx
+          key: ${{ runner.os }}-${{ runner.arch }}-netherite-backend-v1-${{ hashFiles('backend/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-netherite-backend-v1-
+
+      # Maven Central can rate-limit fresh container builds. Retry only a
+      # detected HTTP 429; do not retry or suppress compilation/test errors.
+      - name: Build backend image
+        run: |
+          set -euo pipefail
+          cache="$RUNNER_TEMP/netherite-backend-buildx"
+          next="${cache}-next"
+          logs="$RUNNER_TEMP/netherite-docker-logs"
+          cache_from=()
+          if [[ -f "$cache/index.json" ]]; then
+            cache_from=(--cache-from "type=local,src=$cache")
+          fi
+
+          for attempt in 1 2 3; do
+            rm -rf "$next"
+            log="$logs/backend-attempt-$attempt.log"
+            if docker buildx build --load --progress=plain \
+              "${cache_from[@]}" --cache-to "type=local,dest=$next,mode=max" \
+              -t netherite-agent-app:ci -f backend/netherite-app/Dockerfile backend 2>&1 | tee "$log"; then
+              # Replace, rather than continually append to, the exported cache.
+              rm -rf "$cache"
+              mv "$next" "$cache"
+              echo "PASS: backend and frontend production images built"
+              exit 0
+            fi
+
+            if (( attempt == 3 )) || ! grep -Eiq 'status code: 429|HTTP[ /][^ ]* 429|429[[:space:]]+Too Many Requests|Too Many Requests \(429\)' "$log"; then
+              echo "::error::Backend image build failed; see the captured log"
+              exit 1
+            fi
+
+            delay=$((attempt * 30))
+            echo "::warning::Dependency service rate-limited the build (HTTP 429); retrying in ${delay}s"
+            sleep "$delay"
+          done
 
       - name: Upload docker build logs (on failure)
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: docker-build-logs
-          path: /tmp
+          path: ${{ runner.temp }}/netherite-docker-logs/
           if-no-files-found: ignore
 
   osv-scan:
