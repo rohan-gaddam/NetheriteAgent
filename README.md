@@ -1,276 +1,165 @@
-# NetheriteAgent — Enterprise AI Agent Control Plane
+# NetheriteAgent
 
-NetheriteAgent is an enterprise AI-agent control plane designed to secure, authorize, govern, and enforce autonomous AI-agent actions against protected enterprise resources.
+**Policy-enforced authorization and execution for enterprise AI agents.**
 
-It acts as a centralized governance layer between AI agents and enterprise APIs. Protected actions are routed through NetheriteAgent for authentication, context preparation, deterministic policy evaluation, and human approval when required.
+[![CI](https://github.com/rohan-gaddam/NetheriteAgent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rohan-gaddam/NetheriteAgent/actions/workflows/ci.yml)
 
-<p align="center">
-  <a href="https://github.com/rohan-gaddam/NetheriteAgent">
-    <strong>GitHub Repository</strong>
-  </a>
-  |
-  <a href="https://github.com/rohan-gaddam/NetheriteAgent/blob/main/BENCHMARKS.md">
-    <strong>Benchmark Results</strong>
-  </a>
-</p>
+NetheriteAgent is a control plane that sits between AI agents and enterprise APIs. It authenticates agents, evaluates requests against deterministic policies, coordinates human approvals, and executes permitted actions through registered resource connectors.
 
----
+The central design choice is to separate what an agent *wants* to do from what it is *authorized* to do. An LLM may interpret a request; it cannot grant permission to execute it.
 
-## Problem Statement
+[Getting started](#getting-started) · [Architecture](#architecture) · [Gateway API](#gateway-api) · [Benchmark results](BENCHMARKS.md)
 
-AI agents can interact with enterprise systems through APIs and perform actions such as retrieving data, modifying records, and triggering workflows.
+Java 21 · Spring Boot · React / TypeScript · PostgreSQL / Flyway · Redis · OPA / Rego · Docker / Caddy
 
-Without a centralized governance layer, organizations may face:
+## The problem
 
-- Unauthorized or unintended agent actions
-- Inconsistent authorization across enterprise integrations
-- Insufficient context when evaluating sensitive requests
-- Limited visibility into agent activity
-- Difficulty enforcing human approval requirements
-- Risk of policy enforcement being bypassed by individual integrations
+An agent with access to a payment API, ERP system, or internal service can do more than generate text. It can change business records and initiate operations. Authorization needs to be enforced outside the agent, using verified identity, resource context, and organization policy.
 
-NetheriteAgent addresses these challenges by providing a centralized control point that evaluates protected actions before they reach enterprise resources.
+For example, a payment refund may be permitted for a trusted agent, require review for a higher-risk request, or be denied when the agent does not have access to the resource. The agent cannot override those outcomes through its prompt.
 
-## Project Goals
+## Architecture
 
-- Provide a centralized authorization gateway for AI-agent actions.
-- Enforce deterministic, policy-based access control.
-- Gather trusted context before evaluating an action.
-- Support explicit allow, deny, and human-approval outcomes.
-- Protect enterprise resources from unauthorized agent operations.
-- Maintain an auditable record of authorization decisions.
-- Separate policy denials from infrastructure failures.
-- Support extensible authentication and enterprise integrations.
-
-## Key Features
-
-### Deterministic Policy Enforcement
-
-NetheriteAgent uses Open Policy Agent (OPA) and Rego policies to evaluate protected actions.
-
-Authorization decisions are made by the policy engine, not by an LLM.
-
-### Canonical Action Processing
-
-Incoming agent requests are normalized into a canonical action representation, allowing the policy engine to evaluate actions consistently across integrations.
-
-### Trusted Context Preparation
-
-Before policy evaluation, NetheriteAgent prepares the request context using available trusted information, such as:
-
-- Agent identity and authentication information
-- Organization and tenant context
-- Requested action and target resource
-- Relevant resource state
-- Applicable policy information
-- Available security signals and action history
-
-### Human Approval Workflow
-
-Actions requiring human review can be routed through an approval workflow.
-
-The system supports the following authorization outcomes:
-
-| Outcome | Meaning |
-|---|---|
-| `ALLOW` | The action is permitted by policy. |
-| `DENY` | The action is rejected. |
-| `HUMAN_APPROVAL` | The action requires human review. |
-
-The defined conflict-resolution order is:
-
-`DENY > HUMAN_APPROVAL > ALLOW`
-
-### Fail-Closed Behavior
-
-NetheriteAgent distinguishes policy denials from infrastructure failures.
-
-- `403` — policy-based denial.
-- `503` — infrastructure or policy-engine availability failure.
-
-If the policy engine is unavailable, the system fails closed rather than allowing an unverified action to proceed.
-
-### Audit Trail
-
-NetheriteAgent uses an append-only audit trail with SHA-256 hash chaining to support tamper-evidence.
-
-The audit design also minimizes the inclusion of sensitive information such as personally identifiable information and secrets.
-
----
-
-## System Architecture
-
-```text
-                  ┌──────────────────────┐
-                  │       AI Agent       │
-                  └──────────┬───────────┘
-                             │
-                             │ Protected action request
-                             ▼
-                  ┌──────────────────────┐
-                  │   NetheriteAgent     │
-                  │    HTTPS Gateway     │
-                  └──────────┬───────────┘
-                             │
-                             ▼
-                  ┌──────────────────────┐
-                  │ Authentication and   │
-                  │ Identity Validation  │
-                  └──────────┬───────────┘
-                             │
-                             ▼
-                  ┌──────────────────────┐
-                  │ Canonical Action     │
-                  │ Normalization        │
-                  └──────────┬───────────┘
-                             │
-                             ▼
-                  ┌──────────────────────┐
-                  │ Trusted Context      │
-                  │ Preparation          │
-                  └──────────┬───────────┘
-                             │
-                             ▼
-                  ┌──────────────────────┐
-                  │ OPA Policy Engine    │
-                  │ Rego v1              │
-                  └──────────┬───────────┘
-                             │
-                 ┌───────────┼────────────┐
-                 ▼           ▼            ▼
-              ALLOW         DENY    HUMAN_APPROVAL
-                 │           │            │
-                 ▼           ▼            ▼
-          Protected API   Reject       Approval
-          / Resource      Request      Workflow
-                 │
-                 ▼
-             Audit Trail
+```mermaid
+flowchart TB
+    Agent["AI agent"] --> Edge["HTTPS gateway · Caddy"]
+    Operator["Operations / approval UI"] --> Edge
+    Edge -->|Agent API| Identity["Authentication & tenant identity"]
+    Edge -->|Management API| Manage["Tenant-scoped administration"]
+    Identity --> Normalize["Canonical action normalization"]
+    Normalize --> Context["Trusted context"]
+    LLM["Optional LLM · candidate only"] -.-> Normalize
+    Context --> OPA{"OPA / Rego policy"}
+    OPA -->|DENY| Reject["Reject request"]
+    OPA -->|HUMAN_APPROVAL| Ticket["Approval ticket"]
+    OPA -->|ALLOW| Execute["Idempotency · lock · routing · binding · SSRF checks"]
+    Manage --> Review["Designated human reviewer"]
+    Ticket --> Review
+    Review -->|Approved| Resume["Verify ticket & re-evaluate policy"]
+    Resume -->|Policy permits| Execute
+    Execute --> Connector["Registered resource connector"]
+    Connector --> Resource["Enterprise API"]
+    Reject -.-> Audit["Audit trail"]
+    Ticket -.-> Audit
+    Review -.-> Audit
+    Execute -.-> Audit
+    Context -.-> PG[("PostgreSQL")]
+    Execute -.-> Redis[("Redis")]
+    Audit --> PG
 ```
 
-## Authorization Flow
+The Java backend is a modular monolith with 13 Maven modules. PostgreSQL stores control-plane state, approval tickets and audit records; Redis supports distributed coordination; OPA evaluates Rego policies. The React interface provides agent and resource administration, approval review, and audit visibility.
 
-1. An AI agent sends a protected action request to the NetheriteAgent HTTPS endpoint.
-2. NetheriteAgent validates the request and its authentication context.
-3. The incoming request is normalized into a canonical action.
-4. NetheriteAgent gathers the trusted context required for policy evaluation.
-5. OPA evaluates the action using the configured Rego policies.
-6. The system returns an authorization outcome.
-7. An allowed action can proceed to the protected enterprise resource.
-8. A denied action is rejected.
-9. An action requiring human approval is routed through the approval workflow.
-10. Authorization activity is recorded in the audit trail.
+See [architecture and module boundaries](docs/architecture.md) and [LLM normalization](docs/llm-normalization.md) for implementation details.
 
-## Role of the LLM
+## Key capabilities
 
-The LLM is used only for constrained parsing tasks, such as helping interpret natural-language input into a structured representation.
+| Capability | Implementation |
+| --- | --- |
+| Deterministic authorization | OPA / Rego; decision precedence: `DENY > HUMAN_APPROVAL > ALLOW`. |
+| Tenant isolation | Agent API keys establish identity and organization; routing checks registered resources and bindings. |
+| Human approval | Sensitive requests return approval tickets; approved actions have a controlled continuation path. |
+| Fail-closed execution | Policy-engine failures return an infrastructure error instead of granting access. |
+| Distributed coordination | Agent-scoped idempotency, Redis-backed locks, and rate limiting. |
+| Audit integrity | Append-only, SHA-256 hash-chained audit records and sensitive-data redaction. |
+| Resource integration | HTTP REST, ERPNext, and AI-ERP connector implementations; SSRF checks on outbound routing. |
+| Optional semantic input | Gemini or OpenRouter can produce action candidates; deterministic validation and policy evaluation remain authoritative. |
 
-The LLM does not make authorization decisions.
+## Gateway API
 
-The final authorization decision is made by the deterministic OPA policy engine using the prepared request context and configured policies.
+`POST /v1/gateway/execute` accepts a structured action and a registered resource name. Credentials are sent in the `X-Netherite-Agent-Key` header, not in the request body.
 
----
+Illustrative request using the payment resource fixture from the integration tests:
 
-## Technology Stack
-
-| Component | Technology |
-|---|---|
-| Backend | Java, Spring Boot |
-| Policy Engine | Open Policy Agent (OPA) |
-| Policy Language | Rego v1 |
-| Database | PostgreSQL |
-| Frontend | React, TypeScript |
-| Build Tool | Maven |
-| Audit Integrity | SHA-256 hash chaining |
-| Authorization | Deterministic policy-based evaluation |
-
-## Security Design
-
-NetheriteAgent is designed around the following security principles:
-
-- **Deterministic authorization:** Decisions are made by the policy engine, not by an LLM.
-- **Fail-closed behavior:** Policy-engine outages do not result in automatic authorization.
-- **Separation of concerns:** Authentication, context preparation, policy evaluation, approval, and execution have separate responsibilities.
-- **Explicit outcomes:** Allow, deny, and human approval are represented as distinct results.
-- **Auditability:** Authorization activity is recorded in an append-only, hash-chained audit trail.
-- **Sensitive-data minimization:** Audit records are designed to minimize exposure of secrets and personally identifiable information.
-
----
-
-## Benchmark Results
-
-The repository includes benchmark documentation describing selected local test runs and their test conditions.
-
-| Test | Reported Result |
-|---|---|
-| Idempotency test | 4,000 requests using 20 keys |
-| Downstream executions | Exactly 20 |
-| Duplicate executions | 0 |
-| Failed keys | 0 |
-| Unexpected responses | 0 |
-| OPA outage behavior | 11/11 requests returned HTTP 503 |
-| Downstream calls during OPA outage | 0 |
-| Recovery after OPA restart | 25/25 requests succeeded |
-| Connector stress test | 1,500 measured requests; 100% successful in the documented configuration |
-
-The tests used local infrastructure and a stubbed or loopback downstream service. These results describe the documented test configurations and are not production-scale performance guarantees.
-
-For full methodology, conditions, and results, see:
-
-**[BENCHMARKS.md — Benchmark Methodology and Results](https://github.com/rohan-gaddam/NetheriteAgent/blob/main/BENCHMARKS.md)**
-
----
-
-## Project Status
-
-NetheriteAgent is under active development.
-
-Development includes:
-
-- Core control-plane and policy-enforcement functionality
-- Agent authentication and key-security improvements
-- Tenant-scoped administration and control-plane APIs
-- Frontend user interface
-- Organization onboarding and integration workflows
-
-The availability of individual capabilities depends on the current development phase.
-
-## Repository Structure
-
-```text
-NetheriteAgent/
-├── backend/           # Backend services and API implementation
-├── frontend/          # Frontend application
-├── infrastructure/    # Infrastructure and deployment resources
-├── e2e/               # End-to-end tests
-├── docs/              # Project documentation
-├── .github/           # GitHub configuration and workflows
-├── BENCHMARKS.md      # Benchmark methodology and results
-├── README.md          # Project overview
-└── .gitignore
+```json
+{
+  "action": "PAYMENT:REFUND",
+  "resource": "PAYMENT_API",
+  "parameters": { "amount": 100 },
+  "idempotencyKey": "demo-refund-001"
+}
 ```
 
-## Intended Use
+| HTTP status | Outcome |
+| --- | --- |
+| 200 | Permitted action executed successfully (`EXECUTED`). |
+| 202 | Human approval required (`PENDING_APPROVAL`), with a ticket ID. |
+| 403 | Policy denial; the requested resource operation is not executed. |
+| 503 | Required infrastructure unavailable; execution fails closed. |
 
-NetheriteAgent is intended to serve as a centralized governance and authorization layer for AI agents interacting with protected enterprise resources.
+This example requires a registered agent, resource, policy and binding. It is not a live payment integration. Run the [gateway demonstration](docs/gateway-demo.md) to exercise the existing test fixtures without sending requests to a real payment service.
 
-It helps organizations enforce consistent authorization policies, control sensitive actions, introduce human review where required, and maintain visibility into agent activity.
+## Getting started
 
-## Disclaimer
+### Prerequisites
 
-NetheriteAgent is a software project under active development.
+- Java 21 and Maven 3.9+
+- Node.js 22 and npm
+- Docker with Compose v2 for the complete local stack
+- Git
 
-Its documented architecture and benchmark results do not constitute a claim of production readiness, independent security certification, or guaranteed performance under all workloads.
+```bash
+git clone https://github.com/rohan-gaddam/NetheriteAgent.git
+cd NetheriteAgent
+```
 
-Organizations should conduct their own security reviews, integration testing, and operational validation before using the system to protect production resources.
+Run the backend regression suite:
 
-## Author
+```bash
+mvn -f backend/pom.xml -B -ntp -pl netherite-app -am test
+```
 
-**Rohan Gaddam**
+Run frontend tests and the production build:
 
-- GitHub: [rohan-gaddam](https://github.com/rohan-gaddam)
-- Project Repository: [NetheriteAgent](https://github.com/rohan-gaddam/NetheriteAgent)
+```bash
+cd frontend
+npm ci
+npm test
+npm run build
+```
 
----
+For the full application, follow the [fresh-install guide](docs/local-development.md#run-the-complete-stack). It covers building the backend artifact, provisioning local secrets and starting PostgreSQL, Redis, OPA, Spring Boot and the Caddy edge. No LLM API key is required for structured requests.
 
-If you find this project interesting, feel free to explore the repository and its documentation.
+## Engineering validation
+
+The project includes backend regression tests, frontend tests, Docker build validation and secret scanning in [GitHub Actions](.github/workflows/ci.yml).
+
+Selected **recorded local test results**:
+
+| Test | Recorded result |
+| --- | --- |
+| Backend regression | 695 tests; 0 failures or errors |
+| Idempotency | 4,000 requests across 20 keys; exactly 20 downstream executions |
+| OPA outage | 11/11 requests returned HTTP 503; zero downstream calls |
+| OPA recovery | 25/25 requests succeeded |
+| Connector stress | 1,500/1,500 requests succeeded in the final ramped run |
+
+These are historical measurements, not current CI counts, independently reproduced results or production capacity guarantees. The connector stress test used a loopback mock and did not exercise the complete gateway. Higher-load gateway experiments also recorded failures. [BENCHMARKS.md](BENCHMARKS.md) documents workloads, successful and unsuccessful runs, and limitations.
+
+## Repository layout
+
+```text
+backend/         Java 21 / Spring Boot Maven modules
+frontend/        React, TypeScript and Vite
+infrastructure/  Docker Compose, Caddy, PostgreSQL, Redis and Rego policies
+e2e/             Browser-based end-to-end test scripts
+docs/            Architecture, deployment, operations and security documentation
+.github/         CI and deployment workflow definitions
+BENCHMARKS.md    Test methodology and recorded results
+```
+
+## Documentation
+
+- [Local development and deployment](docs/local-development.md)
+- [Gateway demonstration](docs/gateway-demo.md)
+- [Architecture and design decisions](docs/architecture.md)
+- [Production deployment](docs/production-deployment.md)
+- [CI/CD pipeline](docs/ci-cd.md)
+- [Operations and recovery](docs/operations-and-recovery.md)
+- [Security and responsible disclosure](SECURITY.md)
+
+## Project status
+
+NetheriteAgent is an actively developed engineering project, not a certified or production-ready security product. Production use requires independent security review, integration testing, operational validation, and controls that prevent agents from bypassing the gateway.
+
+**Author:** [Rohan Gaddam](https://github.com/rohan-gaddam)

@@ -2,7 +2,7 @@
 #
 # Pipeline gates (every job fails the run on error):
 #   backend         Maven regression for the whole reactor (-pl netherite-app -am)
-#   frontend        locked install (npm ci) + production build (tsc + vite)
+#   frontend        locked install (npm ci), Vitest, and production build (tsc + vite)
 #   secret-scan     repository-wide secret scanner (self-test + full scan)
 #   compose-validate  docker compose config validation
 #   docker-build    production image builds + build-context leak gate
@@ -56,7 +56,7 @@ jobs:
           if-no-files-found: ignore
 
   frontend:
-    name: Frontend production build (Node 22)
+    name: Frontend tests and production build (Node 22)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -72,6 +72,10 @@ jobs:
       - name: Install dependencies (locked)
         working-directory: frontend
         run: npm ci --no-audit --no-fund
+
+      - name: Frontend tests (Vitest)
+        working-directory: frontend
+        run: npm test
 
       - name: Production build (tsc + vite)
         working-directory: frontend
