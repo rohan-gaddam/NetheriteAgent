@@ -1,121 +1,141 @@
-# Local Development Guide
+# Local development
+
+This guide uses a fresh checkout and standard toolchain installations. For a production environment, use the [deployment and hardening guide](production-deployment.md).
 
 ## Prerequisites
-- **Java**: Java 21 (Eclipse Temurin JDK 21 located in `.tools/jdk-21`)
-- **Maven**: Apache Maven 3.9.9 (located in `.tools/maven`)
-- **Node.js**: 22 LTS is the CI-pinned toolchain (`.github/workflows/ci.yml`); a newer local
-  Node (e.g. 25.9.0) also builds.
-- **Docker** (Optional for containerized infrastructure): Docker & Docker Compose
 
----
+| Tool | Version / notes |
+| --- | --- |
+| Java | JDK 21 |
+| Maven | 3.9+; CI uses Maven with Java 21 |
+| Node.js | 22 LTS, matching CI |
+| Docker | Docker Engine or Docker Desktop with Compose v2 |
+| Git | For cloning the repository |
 
-## 1. Starting Infrastructure Services (Docker Compose)
-When Docker is available, start PostgreSQL 16, Redis 7, and OPA:
+The Linux/macOS secret generator also uses Bash, `xxd`, `unzip`, and standard shell utilities. On Windows, use PowerShell and the Windows secret generator. Confirm that `java -version`, `mvn -version`, `node --version`, and `docker compose version` report working installations.
+
+## Run tests and builds
+
+From the repository root:
+
 ```bash
-cd infrastructure/docker
-docker compose up -d
+mvn -f backend/pom.xml -B -ntp -pl netherite-app -am test
 ```
 
-Service endpoints:
-- **PostgreSQL 16**: `localhost:5432` (Database: `netherite`, User: `netherite_admin`, Password: `netherite_secure_pass`)
-- **Redis 7**: `localhost:6379`
-- **OPA**: `http://localhost:8181`
+In a separate terminal, from the repository root:
 
-### 1.1 Backup, restore & operational checks (WS9)
-
-Local backup (requires the compose stack up):
-```powershell
-& .\infrastructure\docker\scripts\netherite-backup.ps1
-# -> infrastructure\docker\backups\netherite-pg-<ts>.dump + .json manifest
-```
-
-Validate / restore into a disposable container (never touches your local DB):
-```powershell
-& .\infrastructure\docker\scripts\netherite-restore.ps1 -BackupFile .\backups\netherite-pg-*.dump
-& .\infrastructure\docker\scripts\netherite-restore.ps1 -BackupFile .\backups\netherite-pg-*.dump -PerformRestore
-```
-
-Read-only health of stack + backups:
-```powershell
-& .\infrastructure\docker\scripts\netherite-ops-checks.ps1
-```
-
-Regression for the tooling (disposable resources only):
-```powershell
-& .\infrastructure\docker\scripts\netherite-ops-tests.ps1
-```
-
-Full details and recovery procedures: `docs/operations-and-recovery.md`.
-
----
-
-## 2. Building and Running the Backend
-Build using project-local JDK 21 and Maven:
-```powershell
-$projectDir = "E:\Rohan Projects\NetheriteAgent"
-$env:JAVA_HOME = "$projectDir\.tools\jdk-21"
-$env:PATH = "$projectDir\.tools\jdk-21\bin;$projectDir\.tools\maven\bin;$env:PATH"
-
-cd backend
-mvn clean install
-```
-
-Run the Spring Boot application:
-```powershell
-mvn spring-boot:run -pl netherite-app
-```
-Backend API will start on: `http://localhost:8080`
-- Swagger UI: `http://localhost:8080/swagger-ui/index.html`
-- Health Endpoint: `http://localhost:8080/actuator/health`
-
-### Logging profiles (WS8)
-- Default (shell) run: plain logback text logs.
-- Structured JSON logs (the production/compose shape): run with
-  `SPRING_PROFILES_ACTIVE=structured` (or set `SPRING_PROFILES_ACTIVE=structured` on
-  `mvn spring-boot:run`). Each line is one JSON object (`ts, level, logger, thread, service,
-  environment, requestId, message`, plus event keys).
-- Every HTTP response carries `X-Correlation-Id` (validated inbound value or a fresh UUID)
-  so you can join a request to its `requestId` in the logs.
-
----
-
-## 3. Building and Running the Frontend
 ```bash
 cd frontend
-npm install
-npm run dev
+npm ci
+npm test
+npm run build
 ```
-Frontend development server will start on: `http://localhost:3000`. Its proxy routes `/v1` and `/actuator` to the deployed Caddy edge at `https://localhost` (the self-signed local certificate is accepted with `secure: false`); the `Secure` attribute on backend cookies is stripped dev-only so the http dev browser can hold the session, matching the app's scheme-aware cookie behavior on the production https path.
 
----
+The backend suite uses the project's test configuration. External-infrastructure integration tests have additional requirements; see [CI/CD](ci-cd.md). The [gateway demo](gateway-demo.md) describes a focused test run that uses a mock downstream.
 
-## 4. Designated Authorized Person bootstrap (WS6)
+On Windows, `./build_backend.ps1` also runs Maven against the backend, using the installed toolchain or an existing optional `.tools` installation.
 
-There are no roles. Each organization has at most one designated authorized person (see
-`docs/architecture.md`). After a fresh database, the owner's organization is designated
-automatically at first owner login.
+## Run the complete stack
 
-To designate the first person of another organization (deployment owner only):
+Use a disposable local development environment, not a shared or production deployment. The Compose stack publishes HTTP and HTTPS ports on the host; keep it isolated from untrusted networks. The database, Redis and OPA services are on the Docker network, not published as host ports.
+
+### 1. Build the backend artifact
+
+From the repository root:
+
+```bash
+mvn -f backend/pom.xml -pl netherite-app -am -DskipTests package
+```
+
+The host-side secret generation scripts extract the application's BCrypt dependencies from `backend/netherite-app/target/netherite-app-0.1.0-SNAPSHOT.jar`, so this step must precede secret generation.
+
+### 2. Configure and generate local secrets
+
+Linux/macOS, from the repository root:
+
+```bash
+cd infrastructure/docker
+cp .env.example .env
+# Edit .env: set OWNER_EMAIL to a local login identity; retain SITE_ADDRESS=localhost.
+read -r -s -p 'Owner login password: ' OWNER_PASSWORD
+printf '\n'
+export OWNER_PASSWORD
+bash scripts/generate-secrets.sh
+unset OWNER_PASSWORD
+```
+
+Windows PowerShell, from the repository root:
 
 ```powershell
-$login = Invoke-RestMethod -Uri http://localhost:8080/v1/auth/login -Method Post -ContentType 'application/json' -Body '{"email":"<owner>","password":"<pw>"}' -SessionVariable s
-Invoke-RestMethod -Uri "http://localhost:8080/v1/control/organizations/<orgId>/authorized-person" -Method Post -WebSession $s -ContentType 'application/json' -Body '{"userId":"<memberUserId>"}'
+Set-Location infrastructure/docker
+Copy-Item .env.example .env
+# Edit .env: set OWNER_EMAIL to a local login identity; retain SITE_ADDRESS=localhost.
+& ./scripts/generate-secrets.ps1
 ```
 
-The frontend exposes the designation and transfer on **Authorized Person** (sidebar). A member
-who is not designated sees a fail-closed notice; the designated person can transfer with the
-member picker.
+The PowerShell script prompts for the owner password if `OWNER_PASSWORD` is not set. The scripts create the Docker secret files under the git-ignored `secrets/` directory. Do not copy secrets into `.env`, commit them, or run the generators against an existing deployment: rerunning them can rotate credentials. Preserve the credential-encryption key for an existing database.
 
----
+The default LLM provider is `none`. Structured action requests do not require an LLM key. Natural-language normalization needs a configured provider and its corresponding file secret; see [LLM normalization](llm-normalization.md).
 
-## 5. CI/CD (WS7)
+### 3. Build and start the stack
 
-The pushing hooks that would normally run here run in GitHub Actions instead (no local Git
-remote), see `docs/ci-cd.md`. The same commands are available locally:
+From `infrastructure/docker`:
 
-- Backend regression: `mvn -o -pl netherite-app -am test` (offline, from `backend/`);
-  PostgreSQL integration suite additionally requires the `pgverify` PG on `localhost:5433`
-  (`mvn -o -pl netherite-app -am test "-Dtest=PostgresApprovalPersistenceIT,PostgresUpgradePathIT,EnterpriseRuntimeIT" "-Dsurefire.failIfNoSpecifiedTests=false"`).
-- Frontend: `npm ci && npm run build`.
-- Secret scan: `pwsh infrastructure/docker/scripts/secret-scan.ps1`.
-- Compose config: `docker compose config` (needs `infrastructure/docker/secrets/` provisioned).
+```bash
+docker compose config --quiet
+docker compose up -d --build
+docker compose ps -a
+```
+
+Compose starts PostgreSQL, Redis and OPA, runs a migration service, then starts the backend and frontend. The runtime app does not run Flyway migrations itself.
+
+Inspect status and logs if startup fails:
+
+```bash
+docker compose logs migrate app frontend
+```
+
+The default application address is **https://localhost**. If the HTTPS port is already occupied, adjust `HTTPS_PORT` in `.env` and use the corresponding port in your URL.
+
+### 4. Verify the local application
+
+Caddy uses an internal CA for localhost. Trust the CA only for your isolated development environment if required by your browser; the CA is ephemeral with the current container configuration. Do not disable certificate verification for application requests containing credentials. See the [TLS configuration](production-deployment.md#14-tls--https-caddy) for deployment details.
+
+For a local-only, credential-free health probe against the default port:
+
+```bash
+curl -kfsS https://localhost/healthz
+curl -kfsS https://localhost/actuator/health/readiness
+```
+
+Open the UI and sign in using the `OWNER_EMAIL` configured in `.env` and the owner password provided during secret generation. The owner organization is bootstrapped with its designated authorized person on first owner login.
+
+Use test organizations, mock resources, and synthetic data. Do not connect the local evaluation instance to a production enterprise API.
+
+### 5. Stop the stack
+
+```bash
+docker compose down
+```
+
+This stops the local containers without explicitly removing their named database and Redis volumes. Do not add `-v` unless you intend to delete the local persisted state.
+
+## Frontend development
+
+With the Compose stack running on its default HTTPS port, use a separate terminal:
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+Vite starts on `http://localhost:3000`. Its development proxy forwards `/v1` and `/actuator` to `https://localhost` and handles the local TLS and cookie differences for HTTP development. This proxy is for local development only.
+
+## Further reference
+
+- [Gateway demonstration](gateway-demo.md) — focused automated test walkthrough.
+- [Architecture](architecture.md) — modules, tenant authorization and approval rules.
+- [Deployment](production-deployment.md) — secrets, TLS, migration and health checks.
+- [Operations and recovery](operations-and-recovery.md) — backups, disposable restore drills and operational checks.
+- [CI/CD](ci-cd.md) — CI gates and additional integration-test requirements.
